@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.2] - 2026-12-31
+### Fixed
+- The installed `pdf2text` command converted the file but then ended with `NameError: name 'sys' is not defined`.
+- `--chunk-size`, `--parallel` and `--max-workers` were described in the README but missing from the command.
+- Parallel batch conversion failed because its worker could not be sent to other processes.
+- One damaged PDF no longer stops a whole batch, and a batch in which every file failed exits with 1.
+- `pdf2text folder/ -b` wrote its results inside the folder instead of next to it.
+- `-o` accepts an existing folder, and creates missing ones.
+- The Python functions accept plain text paths, as the README examples show.
+
 ## [0.1.1] - 2025-07-18
 ### Added
 - First public release on PyPI under the name **pdf2text-ocr** (PyPI namespace `pdf2text` was taken).

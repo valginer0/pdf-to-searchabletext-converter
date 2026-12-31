@@ -12,8 +12,10 @@ from pathlib import Path
 from typing import List, Optional, cast, Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import asyncio
+from functools import partial
 
 from pdf2image import convert_from_path, pdfinfo_from_path
+from pdf2image.exceptions import PDFPageCountError, PDFPopplerTimeoutError, PDFSyntaxError
 from PIL import Image
 import pytesseract
 
@@ -22,6 +24,47 @@ from .utils import enhance_image
 logger = logging.getLogger(__name__)
 
 __all__ = ["PDFToTextConverter"]
+
+# Problems with a single file that must not stop a batch
+_FILE_ERRORS = (
+    RuntimeError,
+    OSError,
+    ValueError,
+    Image.DecompressionBombError,
+    PDFPageCountError,
+    PDFPopplerTimeoutError,
+    PDFSyntaxError,
+)
+
+
+def _convert_one(
+    path: Path,
+    output_folder: Path,
+    tesseract_cmd: str,
+    tesseract_config: str,
+    dpi: int,
+    enhance: bool,
+    lang: str,
+    chunk_size: int,
+) -> int:
+    """Convert one PDF of a parallel batch; return 1 on success, 0 on failure.
+
+    Lives at module level because worker processes can't receive local functions.
+    """
+    conv = PDFToTextConverter(tesseract_path=tesseract_cmd, tesseract_config=tesseract_config)
+    try:
+        conv.extract_text_from_pdf(
+            path,
+            conv._safe_join(output_folder, f"{path.stem}.txt"),
+            dpi=dpi,
+            enhance=enhance,
+            lang=lang,
+            chunk_size=chunk_size,
+        )
+    except _FILE_ERRORS as exc:
+        logger.error("Failed processing %s: %s", path, exc)
+        return 0
+    return 1
 
 
 class PDFToTextConverter:
@@ -65,7 +108,7 @@ class PDFToTextConverter:
 
         self._tess_config = tesseract_config
 
-    def _render_page(self, pdf_path: Path, page_num: int, dpi: int) -> Image.Image:
+    def _render_page(self, pdf_path: Path | str, page_num: int, dpi: int) -> Image.Image:
         """Return a single page image rendered via pdf2image."""
         pages = convert_from_path(str(pdf_path), dpi=dpi, first_page=page_num, last_page=page_num)
         return pages[0]
@@ -80,6 +123,7 @@ class PDFToTextConverter:
         return cast(str, pytesseract.image_to_string(img, lang=lang, config=cfg))
 
     def _write_output(self, text: str, output_path: Path) -> None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(text, encoding="utf-8")
         logger.info("Wrote %s", output_path)
 
@@ -89,7 +133,7 @@ class PDFToTextConverter:
 
     def iter_pages(
         self,
-        pdf_path: Path,
+        pdf_path: Path | str,
         *,
         dpi: int = 200,
         enhance: bool = False,
@@ -103,6 +147,7 @@ class PDFToTextConverter:
         streams results instead of aggregating them, so large PDFs can be
         processed incrementally.
         """
+        pdf_path = Path(pdf_path)
         if not pdf_path.exists():
             raise FileNotFoundError(pdf_path)
 
@@ -131,23 +176,30 @@ class PDFToTextConverter:
 
     @staticmethod
     def _process_page_worker(
-        pdf_path: str, idx: int, dpi: int, enhance: bool, lang: str
+        pdf_path: str,
+        idx: int,
+        dpi: int,
+        enhance: bool,
+        lang: str,
+        tesseract_cmd: str = "tesseract",
+        tesseract_config: str = "--psm 1",
     ) -> tuple[int, str]:
         """Helper for multiprocessing: render + OCR a single page."""
         from pdf2image import convert_from_path  # re-import for separate process
         from pdf2text.utils import enhance_image  # local import to avoid pickle issues
         import pytesseract
 
+        pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
         pages = convert_from_path(pdf_path, dpi=dpi, first_page=idx, last_page=idx)
         img = pages[0]
         if enhance:
             img = enhance_image(img)
-        text = pytesseract.image_to_string(img, lang=lang)
+        text = pytesseract.image_to_string(img, lang=lang, config=tesseract_config)
         return idx, text
 
     async def extract_text_async(
         self,
-        pdf_path: Path,
+        pdf_path: Path | str,
         *,
         dpi: int = 200,
         enhance: bool = False,
@@ -156,6 +208,7 @@ class PDFToTextConverter:
         use_processes: bool = True,
     ) -> str:
         """Asynchronously extract full text using a process (or thread) pool."""
+        pdf_path = Path(pdf_path)
         if not pdf_path.exists():
             raise FileNotFoundError(pdf_path)
 
@@ -178,6 +231,8 @@ class PDFToTextConverter:
                     dpi,
                     enhance,
                     lang,
+                    pytesseract.pytesseract.tesseract_cmd,
+                    self._tess_config,
                 )
                 for idx in range(1, total_pages + 1)
             ]
@@ -193,8 +248,8 @@ class PDFToTextConverter:
     # ---------------------------------------------------------------------
     def extract_text_from_pdf(
         self,
-        pdf_path: Path,
-        output_path: Path | None = None,
+        pdf_path: Path | str,
+        output_path: Path | str | None = None,
         dpi: int = 200,
         enhance: bool = False,
         lang: str = "eng",
@@ -212,6 +267,7 @@ class PDFToTextConverter:
         enhance : bool, default ``False``
             If *True* run simple image-processing steps before OCR.
         """
+        pdf_path = Path(pdf_path)
         if not pdf_path.exists():
             raise FileNotFoundError(pdf_path)
 
@@ -238,13 +294,13 @@ class PDFToTextConverter:
         full_text = "\n".join(text_chunks)
 
         if output_path:
-            self._write_output(full_text, output_path)
+            self._write_output(full_text, Path(output_path))
         return full_text
 
     def batch_convert(
         self,
-        input_folder: Path,
-        output_folder: Path,
+        input_folder: Path | str,
+        output_folder: Path | str,
         file_extension: str = ".pdf",
         dpi: int = 200,
         enhance: bool = False,
@@ -258,8 +314,11 @@ class PDFToTextConverter:
         Each output file will have the same stem with ``.txt`` extension and be
         written to *output_folder*.
         """
+        input_folder, output_folder = Path(input_folder), Path(output_folder)
         if not input_folder.exists():
             raise FileNotFoundError(input_folder)
+        if not input_folder.is_dir():
+            raise NotADirectoryError(input_folder)
         output_folder.mkdir(parents=True, exist_ok=True)
 
         pdf_files = sorted(input_folder.glob(f"*{file_extension}"))
@@ -267,25 +326,20 @@ class PDFToTextConverter:
         if not pdf_files:
             return 0
 
-        expected_errors = (RuntimeError, FileNotFoundError)
-
         processed = 0
         if parallel:
-            def _worker(path: Path) -> int:
-                conv = PDFToTextConverter()
-                dest = conv._safe_join(output_folder, f"{path.stem}.txt")
-                conv.extract_text_from_pdf(
-                    path,
-                    dest,
-                    dpi=dpi,
-                    enhance=enhance,
-                    lang=lang,
-                    chunk_size=chunk_size,
-                )
-                return 1
-
+            worker = partial(
+                _convert_one,
+                output_folder=output_folder,
+                tesseract_cmd=pytesseract.pytesseract.tesseract_cmd,
+                tesseract_config=self._tess_config,
+                dpi=dpi,
+                enhance=enhance,
+                lang=lang,
+                chunk_size=chunk_size,
+            )
             with ProcessPoolExecutor(max_workers=max_workers) as pool:
-                processed = sum(pool.map(_worker, pdf_files))
+                processed = sum(pool.map(worker, pdf_files))
             logger.info("Parallel batch conversion complete → %s (%d files)", output_folder, processed)
             return processed
 
@@ -300,7 +354,7 @@ class PDFToTextConverter:
                     lang=lang,
                     chunk_size=chunk_size,
                 )
-            except expected_errors as exc:
+            except _FILE_ERRORS as exc:
                 # Log full stack in debug mode for easier diagnosis
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.exception("Failed processing %s", pdf_file)
